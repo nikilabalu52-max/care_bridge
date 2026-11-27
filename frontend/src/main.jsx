@@ -262,40 +262,40 @@ function FollowUps() {
 }
 
 function DischargeInstructions() {
-  const [admissions, setAdmissions] = useState([]);
-  const [admissionId, setAdmissionId] = useState("");
+  const [scenarios, setScenarios] = useState([]);
+  const [scenarioId, setScenarioId] = useState("");
   const [language, setLanguage] = useState("en");
   const [summary, setSummary] = useState(null);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
   const user = JSON.parse(localStorage.getItem("carebridge_user") || "{}");
   useEffect(() => {
-    api.get("/discharge/admissions").then(({ data }) => {
-      setAdmissions(data);
-      if (data.length) setAdmissionId(String(data[0].admission_id));
-    }).catch(error => setMessage(error.response?.data?.detail || "Unable to load discharged encounters."));
+    api.get("/discharge/demo/scenarios").then(({ data }) => {
+      setScenarios(data);
+      if (data.length) setScenarioId(data[0].scenario_id);
+    }).catch(error => setMessage(error.response?.data?.detail || "Unable to load synthetic demo scenarios."));
   }, []);
   useEffect(() => {
-    if (!admissionId) {
+    if (!scenarioId) {
       setSummary(null);
       return;
     }
     setSummary(null);
     setMessage("");
-    api.get(`/discharge/${admissionId}`)
+    api.get(`/discharge/demo/scenarios/${scenarioId}`)
       .then(({ data }) => {
         setSummary(data.summary);
         if (data.summary?.content?.language) setLanguage(data.summary.content.language);
       })
-      .catch(error => setMessage(error.response?.data?.detail || "Unable to load the discharge draft."));
-  }, [admissionId]);
+      .catch(error => setMessage(error.response?.data?.detail || "Unable to load the synthetic demo draft."));
+  }, [scenarioId]);
   async function generate() {
     setLoading(true);
     setMessage("");
     try {
-      const { data } = await api.post(`/discharge/${admissionId}/generate`, null, { params: { language } });
+      const { data } = await api.post(`/discharge/demo/scenarios/${scenarioId}/generate`, null, { params: { language } });
       setSummary(data);
-      setMessage("Patient-friendly draft generated locally. Review the translation and details before approval.");
+      setMessage("Synthetic demo draft generated. Review the translation and details before approval.");
     } catch (error) {
       setMessage(error.response?.data?.detail || "Unable to generate a draft.");
     } finally {
@@ -306,10 +306,10 @@ function DischargeInstructions() {
     setLoading(true);
     setMessage("");
     try {
-      const { data } = await api.post(`/discharge/summaries/${summary.id}/approve`, { content: summary.content });
+      const { data } = await api.post(`/discharge/demo/summaries/${summary.id}/approve`, { content: summary.content });
       setSummary(data);
       setMessage("Clinician approval recorded.");
-      setAdmissions(current => current.map(item => item.admission_id === data.admission_id
+      setScenarios(current => current.map(item => item.scenario_id === data.scenario_id
         ? { ...item, summary_status: data.status } : item));
     } catch (error) {
       setMessage(error.response?.data?.detail || "Unable to approve this summary.");
@@ -327,12 +327,12 @@ function DischargeInstructions() {
   const labels = content?.labels || {};
   const editable = summary?.status === "Draft" && ["Clinician", "Administrator"].includes(user.role);
   return <main className="content">
-    <PageHeader eyebrow="PATIENT TRANSITION" title="Patient-friendly discharge instructions" subtitle="Choose a language, review the draft, and obtain clinician approval before sharing." />
+    <PageHeader eyebrow="SYNTHETIC DEMO" title="Patient-friendly discharge instructions" subtitle="Use fictional examples for this feature only; these records do not affect the risk worklist or analytics." />
     <article className="panel discharge-panel">
       <div className="discharge-toolbar">
-        <label className="field-label">Discharged encounter
-          <select value={admissionId} onChange={event => setAdmissionId(event.target.value)}>
-            {admissions.map(item => <option value={item.admission_id} key={item.admission_id}>{item.patient_name} · {item.patient_id} · {item.diagnosis}</option>)}
+        <label className="field-label">Synthetic discharge example
+          <select value={scenarioId} onChange={event => setScenarioId(event.target.value)}>
+            {scenarios.map(item => <option value={item.scenario_id} key={item.scenario_id}>{item.patient_name} · {item.department} · {item.diagnosis}</option>)}
           </select>
         </label>
         <label className="field-label">Patient language
@@ -345,15 +345,16 @@ function DischargeInstructions() {
             <option value="kn">Kannada · ಕನ್ನಡ</option>
           </select>
         </label>
-        <button className="primary-button" onClick={generate} disabled={!admissionId || loading || !["Clinician", "Administrator"].includes(user.role)}>{loading ? "Generating..." : summary ? "Create selected-language draft" : "Generate patient draft"}</button>
+        <button className="primary-button" onClick={generate} disabled={!scenarioId || loading || !["Clinician", "Administrator"].includes(user.role)}>{loading ? "Generating..." : summary ? "Create selected-language draft" : "Generate patient draft"}</button>
         {summary && <span className={`status-pill ${summary.status === "Approved" ? "approved" : ""}`}>{summary.status}</span>}
       </div>
       {message && <div className={`upload-message ${message.includes("Unable") ? "error" : "success"}`}>{message}</div>}
+      <div className="synthetic-demo-banner">{content?.synthetic_notice || "Synthetic demo data only. This is not a real patient's record or medical instructions."}</div>
       {content && <div className="discharge-content">
         <p className="discharge-intro">{content.intro}</p>
         <div className="discharge-facts">
-          <div><span>{labels.patient || "Patient"}</span><strong>{content.patient} · {content.patient_id}</strong></div>
-          <div><span>{labels.admission_reason || "Reason for stay"}</span><strong>{content.diagnosis_note}</strong></div>
+          <div><span>{labels.patient || "Patient"}</span><strong>{content.patient} · {content.patient_id}<small>{content.department}</small></strong></div>
+          <div><span>{labels.admission_reason || "Reason for stay"}</span><strong>{content.admission_reason}</strong></div>
           <div><span>{labels.discharge_date || "Discharge date"}</span><strong>{content.discharge_date}</strong></div>
         </div>
         <label className="field-label">{labels.medication_information || "Medication information"}<textarea disabled={!editable} value={content.medication_information} onChange={event => updateText("medication_information", event.target.value)}/></label>

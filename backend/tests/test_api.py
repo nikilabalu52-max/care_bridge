@@ -252,3 +252,70 @@ def test_discharge_draft_rejects_unsupported_language(client):
         headers=headers,
     )
     assert response.status_code == 422
+
+
+def test_synthetic_discharge_scenarios_are_separate_and_require_clinician_approval(client):
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "clinician@test.local", "password": "test-password"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    real_admissions_before = client.get(
+        "/api/v1/discharge/admissions", headers=headers
+    ).json()
+
+    scenarios = client.get(
+        "/api/v1/discharge/demo/scenarios", headers=headers
+    ).json()
+    assert len(scenarios) == 3
+    assert all(item["is_synthetic_demo"] for item in scenarios)
+    assert all(item["patient_id"].startswith("DEMO-DIS-") for item in scenarios)
+
+    scenario_id = "demo-diabetes"
+    generated = client.post(
+        f"/api/v1/discharge/demo/scenarios/{scenario_id}/generate",
+        params={"language": "ta"},
+        headers=headers,
+    )
+    assert generated.status_code == 200
+    draft = generated.json()
+    assert draft["status"] == "Draft"
+    assert draft["content"]["is_synthetic_demo"] is True
+    assert draft["content"]["language"] == "ta"
+    assert draft["content"]["admission_reason"] == "வகை 2 நீரிழிவு"
+    assert "Metformin" in draft["content"]["medication_information"]
+    assert "கற்பனையானது" in draft["content"]["synthetic_notice"]
+    assert draft["content"]["follow_up_arrangements"]
+
+    approved = client.post(
+        f"/api/v1/discharge/demo/summaries/{draft['id']}/approve",
+        headers=headers,
+        json={"content": draft["content"]},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "Approved"
+
+    real_admissions_after = client.get(
+        "/api/v1/discharge/admissions", headers=headers
+    ).json()
+    assert real_admissions_after == real_admissions_before
+
+
+@pytest.mark.parametrize("language", ["en", "ta", "ml", "hi", "te", "kn"])
+def test_synthetic_discharge_drafts_support_every_language(client, language):
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "clinician@test.local", "password": "test-password"},
+    ).json()["access_token"]
+    response = client.post(
+        "/api/v1/discharge/demo/scenarios/demo-diabetes/generate",
+        params={"language": language},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 200
+    content = response.json()["content"]
+    assert content["language"] == language
+    assert content["is_synthetic_demo"] is True
+    assert content["synthetic_notice"]
+    assert content["medication_information"]
+    assert content["follow_up_arrangements"]

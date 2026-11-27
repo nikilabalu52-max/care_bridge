@@ -33,7 +33,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.model_selection import GroupShuffleSplit
 
-from app.translations import DISCHARGE_COPY, LANGUAGES
+from app.discharge_demo_data import (
+    SYNTHETIC_DISCHARGE_SCENARIOS,
+    synthetic_discharge_scenarios,
+)
+from app.translations import DISCHARGE_COPY, LANGUAGES, SYNTHETIC_DISCHARGE_COPY
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./hospital.db")
 OUTCOME_UNKNOWN = 2
@@ -133,6 +137,16 @@ class DischargeSummary(Base):
     __tablename__ = "discharge_summaries"
     id = Column(Integer, primary_key=True)
     admission_id = Column(Integer, ForeignKey("admissions.id"), nullable=False)
+    content = Column(Text, nullable=False)
+    status = Column(String, default="Draft")
+    approved_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SyntheticDischargeSummary(Base):
+    __tablename__ = "synthetic_discharge_summaries"
+    id = Column(Integer, primary_key=True)
+    scenario_id = Column(String, nullable=False, index=True)
     content = Column(Text, nullable=False)
     status = Column(String, default="Draft")
     approved_by = Column(Integer, ForeignKey("users.id"), nullable=True)
@@ -1036,3 +1050,135 @@ def approve_discharge_summary(
     db.commit()
     db.refresh(summary)
     return discharge_summary_payload(summary)
+
+
+def synthetic_discharge_summary_payload(summary):
+    return {
+        "id": summary.id,
+        "scenario_id": summary.scenario_id,
+        "status": summary.status,
+        "content": json.loads(summary.content),
+        "approved_by": summary.approved_by,
+        "created_at": summary.created_at.isoformat() if summary.created_at else None,
+    }
+
+
+@app.get("/api/v1/discharge/demo/scenarios")
+def list_synthetic_discharge_scenarios(
+    db=Depends(get_db),
+    user=Depends(get_current_user),
+):
+    result = []
+    for scenario in synthetic_discharge_scenarios():
+        summary = db.query(SyntheticDischargeSummary).filter(
+            SyntheticDischargeSummary.scenario_id == scenario["scenario_id"]
+        ).order_by(SyntheticDischargeSummary.id.desc()).first()
+        result.append({
+            **scenario,
+            "summary_status": summary.status if summary else "Not generated",
+        })
+    return result
+
+
+@app.get("/api/v1/discharge/demo/scenarios/{scenario_id}")
+def get_synthetic_discharge_draft(
+    scenario_id: str,
+    db=Depends(get_db),
+    user=Depends(get_current_user),
+):
+    if scenario_id not in SYNTHETIC_DISCHARGE_SCENARIOS:
+        raise HTTPException(status_code=404, detail="Synthetic demo scenario not found")
+    summary = db.query(SyntheticDischargeSummary).filter(
+        SyntheticDischargeSummary.scenario_id == scenario_id
+    ).order_by(SyntheticDischargeSummary.id.desc()).first()
+    return {
+        "summary": synthetic_discharge_summary_payload(summary) if summary else None
+    }
+
+
+@app.post("/api/v1/discharge/demo/scenarios/{scenario_id}/generate")
+def generate_synthetic_discharge_draft(
+    scenario_id: str,
+    language: str = "en",
+    db=Depends(get_db),
+    user=Depends(get_current_user),
+):
+    if user.role not in ("Clinician", "Administrator"):
+        raise HTTPException(status_code=403, detail="Clinician permission required")
+    if language not in LANGUAGES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported language. Choose one of: {', '.join(LANGUAGES)}",
+        )
+    scenario = SYNTHETIC_DISCHARGE_SCENARIOS.get(scenario_id)
+    if not scenario:
+        raise HTTPException(status_code=404, detail="Synthetic demo scenario not found")
+
+    translation = DISCHARGE_COPY[language]
+    demo_translation = SYNTHETIC_DISCHARGE_COPY[language]
+    diagnosis = scenario["diagnoses"][language]
+    follow_up_date = (
+        date.today() + timedelta(days=scenario["follow_up_days"])
+    ).isoformat()
+    content = {
+        "is_synthetic_demo": True,
+        "synthetic_notice": demo_translation["notice"],
+        "language": language,
+        "language_name": LANGUAGES[language],
+        "labels": translation["labels"],
+        "intro": translation["intro"],
+        "patient": scenario["patient_name"],
+        "patient_id": scenario["patient_id"],
+        "department": scenario["department"],
+        "admission_reason": diagnosis,
+        "diagnosis": diagnosis,
+        "discharge_date": (
+            date.today() - timedelta(days=1)
+        ).isoformat(),
+        "medication_information": demo_translation["medications"].format(
+            medications=", ".join(scenario["medications"])
+        ),
+        "follow_up_arrangements": [
+            demo_translation["follow_up_title"],
+            (
+                f"{translation['activities'][scenario['follow_up_activity']]} "
+                f"— {follow_up_date}"
+            ),
+        ],
+        "care_instructions": translation["care_instructions"],
+        "warning_signs": translation["warning_signs"],
+        "contact_information": demo_translation["contact"],
+        "review_notice": translation["review_notice"],
+    }
+    summary = SyntheticDischargeSummary(
+        scenario_id=scenario_id,
+        content=json.dumps(content),
+        status="Draft",
+    )
+    db.add(summary)
+    db.commit()
+    db.refresh(summary)
+    return synthetic_discharge_summary_payload(summary)
+
+
+@app.post("/api/v1/discharge/demo/summaries/{summary_id}/approve")
+def approve_synthetic_discharge_draft(
+    summary_id: int,
+    payload: DischargeApprovalInput,
+    db=Depends(get_db),
+    user=Depends(get_current_user),
+):
+    if user.role not in ("Clinician", "Administrator"):
+        raise HTTPException(status_code=403, detail="Clinician permission required")
+    summary = db.get(SyntheticDischargeSummary, summary_id)
+    if not summary:
+        raise HTTPException(status_code=404, detail="Synthetic demo draft not found")
+    if summary.status != "Draft":
+        raise HTTPException(status_code=409, detail="Only draft summaries can be approved")
+    if payload.content is not None:
+        summary.content = json.dumps(payload.content)
+    summary.status = "Approved"
+    summary.approved_by = user.id
+    db.commit()
+    db.refresh(summary)
+    return synthetic_discharge_summary_payload(summary)
