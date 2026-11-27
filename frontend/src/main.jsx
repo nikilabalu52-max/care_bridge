@@ -264,6 +264,7 @@ function FollowUps() {
 function DischargeInstructions() {
   const [admissions, setAdmissions] = useState([]);
   const [admissionId, setAdmissionId] = useState("");
+  const [language, setLanguage] = useState("en");
   const [summary, setSummary] = useState(null);
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
@@ -279,17 +280,22 @@ function DischargeInstructions() {
       setSummary(null);
       return;
     }
+    setSummary(null);
+    setMessage("");
     api.get(`/discharge/${admissionId}`)
-      .then(({ data }) => { setSummary(data.summary); setMessage(""); })
+      .then(({ data }) => {
+        setSummary(data.summary);
+        if (data.summary?.content?.language) setLanguage(data.summary.content.language);
+      })
       .catch(error => setMessage(error.response?.data?.detail || "Unable to load the discharge draft."));
   }, [admissionId]);
   async function generate() {
     setLoading(true);
     setMessage("");
     try {
-      const { data } = await api.post(`/discharge/${admissionId}/generate`);
+      const { data } = await api.post(`/discharge/${admissionId}/generate`, null, { params: { language } });
       setSummary(data);
-      setMessage("Draft generated from recorded encounter data. Review and edit before approval.");
+      setMessage("Patient-friendly draft generated locally. Review the translation and details before approval.");
     } catch (error) {
       setMessage(error.response?.data?.detail || "Unable to generate a draft.");
     } finally {
@@ -318,9 +324,10 @@ function DischargeInstructions() {
     }));
   }
   const content = summary?.content;
+  const labels = content?.labels || {};
   const editable = summary?.status === "Draft" && ["Clinician", "Administrator"].includes(user.role);
   return <main className="content">
-    <PageHeader eyebrow="PATIENT TRANSITION" title="Discharge instructions" subtitle="Generate a verified-data draft, edit it, and obtain clinician approval before sharing." />
+    <PageHeader eyebrow="PATIENT TRANSITION" title="Patient-friendly discharge instructions" subtitle="Choose a language, review the draft, and obtain clinician approval before sharing." />
     <article className="panel discharge-panel">
       <div className="discharge-toolbar">
         <label className="field-label">Discharged encounter
@@ -328,21 +335,32 @@ function DischargeInstructions() {
             {admissions.map(item => <option value={item.admission_id} key={item.admission_id}>{item.patient_name} · {item.patient_id} · {item.diagnosis}</option>)}
           </select>
         </label>
-        {!summary && <button className="primary-button" onClick={generate} disabled={!admissionId || loading}>{loading ? "Generating..." : "Generate draft"}</button>}
+        <label className="field-label">Patient language
+          <select value={language} onChange={event => setLanguage(event.target.value)}>
+            <option value="en">English</option>
+            <option value="ta">Tamil · தமிழ்</option>
+            <option value="ml">Malayalam · മലയാളം</option>
+            <option value="hi">Hindi · हिन्दी</option>
+            <option value="te">Telugu · తెలుగు</option>
+            <option value="kn">Kannada · ಕನ್ನಡ</option>
+          </select>
+        </label>
+        <button className="primary-button" onClick={generate} disabled={!admissionId || loading || !["Clinician", "Administrator"].includes(user.role)}>{loading ? "Generating..." : summary ? "Create selected-language draft" : "Generate patient draft"}</button>
         {summary && <span className={`status-pill ${summary.status === "Approved" ? "approved" : ""}`}>{summary.status}</span>}
       </div>
       {message && <div className={`upload-message ${message.includes("Unable") ? "error" : "success"}`}>{message}</div>}
       {content && <div className="discharge-content">
+        <p className="discharge-intro">{content.intro}</p>
         <div className="discharge-facts">
-          <div><span>Patient</span><strong>{content.patient} · {content.patient_id}</strong></div>
-          <div><span>Reason / diagnosis</span><strong>{content.admission_reason}</strong></div>
-          <div><span>Discharge date</span><strong>{content.discharge_date}</strong></div>
+          <div><span>{labels.patient || "Patient"}</span><strong>{content.patient} · {content.patient_id}</strong></div>
+          <div><span>{labels.admission_reason || "Reason for stay"}</span><strong>{content.diagnosis_note}</strong></div>
+          <div><span>{labels.discharge_date || "Discharge date"}</span><strong>{content.discharge_date}</strong></div>
         </div>
-        <label className="field-label">Medication information<textarea disabled={!editable} value={content.medication_information} onChange={event => updateText("medication_information", event.target.value)}/></label>
-        <label className="field-label">Follow-up arrangements<textarea disabled={!editable} value={content.follow_up_arrangements.join("\n")} onChange={event => updateText("follow_up_arrangements", event.target.value, true)}/></label>
-        <label className="field-label">Care instructions<textarea disabled={!editable} value={content.care_instructions.join("\n")} onChange={event => updateText("care_instructions", event.target.value, true)}/></label>
-        <label className="field-label">Warning signs<textarea disabled={!editable} value={content.warning_signs.join("\n")} onChange={event => updateText("warning_signs", event.target.value, true)}/></label>
-        <label className="field-label">Contact information<textarea disabled={!editable} value={content.contact_information} onChange={event => updateText("contact_information", event.target.value)}/></label>
+        <label className="field-label">{labels.medication_information || "Medication information"}<textarea disabled={!editable} value={content.medication_information} onChange={event => updateText("medication_information", event.target.value)}/></label>
+        <label className="field-label">{labels.follow_up_arrangements || "Follow-up arrangements"}<textarea disabled={!editable} value={content.follow_up_arrangements.join("\n")} onChange={event => updateText("follow_up_arrangements", event.target.value, true)}/></label>
+        <label className="field-label">{labels.care_instructions || "Care instructions"}<textarea disabled={!editable} value={content.care_instructions.join("\n")} onChange={event => updateText("care_instructions", event.target.value, true)}/></label>
+        <label className="field-label">{labels.warning_signs || "Warning signs"}<textarea disabled={!editable} value={content.warning_signs.join("\n")} onChange={event => updateText("warning_signs", event.target.value, true)}/></label>
+        <label className="field-label">{labels.contact_information || "Contact information"}<textarea disabled={!editable} value={content.contact_information} onChange={event => updateText("contact_information", event.target.value)}/></label>
         <p className="clinical-note">{content.review_notice}</p>
         {editable && <button className="primary-button" onClick={approve} disabled={loading}><Check size={16}/>{loading ? "Saving..." : "Approve instructions"}</button>}
       </div>}

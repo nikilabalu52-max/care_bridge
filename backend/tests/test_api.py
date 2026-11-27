@@ -195,7 +195,7 @@ def test_discharge_summary_requires_approval_and_records_clinician(client):
     assert generated.status_code == 200
     draft = generated.json()
     assert draft["status"] == "Draft"
-    assert "must be reviewed" in draft["content"]["review_notice"]
+    assert "must review" in draft["content"]["review_notice"]
     approved = client.post(
         f"/api/v1/discharge/summaries/{draft['id']}/approve",
         headers=headers,
@@ -203,3 +203,52 @@ def test_discharge_summary_requires_approval_and_records_clinician(client):
     )
     assert approved.status_code == 200
     assert approved.json()["status"] == "Approved"
+
+
+@pytest.mark.parametrize(
+    ("language", "expected_label"),
+    [
+        ("ta", "நோயாளி"),
+        ("ml", "രോഗി"),
+        ("hi", "मरीज़"),
+        ("te", "రోగి"),
+        ("kn", "ರೋಗಿ"),
+    ],
+)
+def test_discharge_drafts_are_localized_without_making_up_missing_data(client, language, expected_label):
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "clinician@test.local", "password": "test-password"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    admissions = client.get("/api/v1/discharge/admissions", headers=headers).json()
+    admission_id = admissions[0]["admission_id"]
+    response = client.post(
+        f"/api/v1/discharge/{admission_id}/generate",
+        params={"language": language},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    content = response.json()["content"]
+    assert content["language"] == language
+    assert content["labels"]["patient"] == expected_label
+    assert content["discharge_date"] != "Not recorded"
+    assert content["review_notice"]
+    assert content["follow_up_arrangements"]
+
+
+def test_discharge_draft_rejects_unsupported_language(client):
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"email": "clinician@test.local", "password": "test-password"},
+    ).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    admission_id = client.get(
+        "/api/v1/discharge/admissions", headers=headers
+    ).json()[0]["admission_id"]
+    response = client.post(
+        f"/api/v1/discharge/{admission_id}/generate",
+        params={"language": "fr"},
+        headers=headers,
+    )
+    assert response.status_code == 422

@@ -33,6 +33,8 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.model_selection import GroupShuffleSplit
 
+from app.translations import DISCHARGE_COPY, LANGUAGES
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./hospital.db")
 OUTCOME_UNKNOWN = 2
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
@@ -927,11 +929,17 @@ def discharge_admissions(db=Depends(get_db), user=Depends(get_current_user)):
 @app.post("/api/v1/discharge/{admission_id}/generate")
 def generate_discharge_summary(
     admission_id: int,
+    language: str = "en",
     db=Depends(get_db),
     user=Depends(get_current_user),
 ):
     if user.role not in ("Clinician", "Administrator"):
         raise HTTPException(status_code=403, detail="Clinician permission required")
+    if language not in LANGUAGES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported language. Choose one of: {', '.join(LANGUAGES)}",
+        )
     admission = db.get(Admission, admission_id)
     if not admission:
         raise HTTPException(status_code=404, detail="Admission not found")
@@ -940,46 +948,49 @@ def generate_discharge_summary(
         Intervention.admission_id == admission.id,
         Intervention.status == "Approved",
     ).all()
+    translation = DISCHARGE_COPY[language]
     follow_up_details = []
     for intervention in approved_interventions:
         followup = db.query(FollowUp).filter(
             FollowUp.intervention_id == intervention.id
         ).first()
         follow_up_details.append({
-            "activity": intervention.intervention_type,
+            "activity": translation["activities"].get(
+                intervention.intervention_type, translation["follow_up_generic"]
+            ),
             "scheduled_date": followup.scheduled_date.isoformat()
-            if followup and followup.scheduled_date else None,
+            if followup and followup.scheduled_date else "",
         })
-    follow_up_text = (
-        [f"{item['activity']} — {item['scheduled_date'] or 'date not recorded'}" for item in follow_up_details]
-        if follow_up_details else
-        ["No clinician-approved follow-up is recorded. Confirm arrangements with your care team."]
-    )
+    follow_up_text = [translation["follow_up_intro"]] if follow_up_details else [
+        translation["follow_up_unknown"]
+    ]
+    for item in follow_up_details:
+        activity = item["activity"]
+        if item["scheduled_date"]:
+            activity += f" — {item['scheduled_date']}"
+        follow_up_text.append(activity)
+        if not item["scheduled_date"]:
+            follow_up_text.append(translation["follow_up_date_unknown"])
     content = {
+        "language": language,
+        "language_name": LANGUAGES[language],
+        "labels": translation["labels"],
+        "intro": translation["intro"],
         "patient": patient.name,
         "patient_id": patient.external_id,
         "admission_reason": admission.diagnosis,
-        "discharge_date": admission.discharge_date.isoformat() if admission.discharge_date else "Not recorded",
         "diagnosis": admission.diagnosis,
-        "medication_information": (
-            f"This record lists {patient.medication_count} medications but does not include their names or doses. "
-            "Confirm your medication list and any changes with your clinician or pharmacist."
+        "diagnosis_note": translation["diagnosis_note"],
+        "discharge_date": admission.discharge_date.isoformat()
+        if admission.discharge_date else translation["date_unknown"],
+        "medication_information": translation["medication_unknown"].format(
+            count=patient.medication_count
         ),
         "follow_up_arrangements": follow_up_text,
-        "care_instructions": [
-            "Follow the instructions provided by your care team.",
-            "Keep an up-to-date list of your medicines and bring it to follow-up visits.",
-            "Do not start, stop, or change a medicine without guidance from your care team.",
-        ],
-        "warning_signs": [
-            "Seek urgent care for severe or rapidly worsening symptoms.",
-            "Contact your care team if you have new or concerning symptoms.",
-        ],
-        "contact_information": (
-            "Use the contact details on your hospital discharge paperwork. "
-            "No phone number is recorded in this demonstration system."
-        ),
-        "review_notice": "This draft must be reviewed and approved by a clinician before being shared with a patient.",
+        "care_instructions": translation["care_instructions"],
+        "warning_signs": translation["warning_signs"],
+        "contact_information": translation["contact_unknown"],
+        "review_notice": translation["review_notice"],
     }
     summary = DischargeSummary(
         admission_id=admission.id,
