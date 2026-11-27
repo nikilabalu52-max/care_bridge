@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: carebridge
+      POSTGRES_USER: carebridge
+      POSTGRES_PASSWORD: carebridge
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://carebridge:carebridge@postgres:5432/carebridge
+      JWT_SECRET: change-this-secret-in-production
+      MODEL_PATH: /app/models/readmission_model.joblib
+    depends_on:
+      - postgres
+    volumes:
+      - backend_models:/app/models
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      - backend
+    ports:
+      - "5173:80"
+
+volumes:
+  postgres_data:
+  backend_models:
