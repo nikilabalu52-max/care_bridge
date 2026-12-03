@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
@@ -37,7 +37,13 @@ from app.discharge_demo_data import (
     SYNTHETIC_DISCHARGE_SCENARIOS,
     synthetic_discharge_scenarios,
 )
+from app.ai_service import (
+    OLLAMA_MODEL,
+    generate_local_ai_text,
+    get_local_ai_status,
+)
 from app.translations import DISCHARGE_COPY, LANGUAGES, SYNTHETIC_DISCHARGE_COPY
+from app.operations_demo_data import CAPACITY_DEFAULTS, synthetic_capacity_admissions
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./hospital.db")
 OUTCOME_UNKNOWN = 2
@@ -49,6 +55,29 @@ Base = declarative_base()
 SECRET_KEY = os.getenv("JWT_SECRET", "development-only-change-this-secret")
 ALGORITHM = "HS256"
 security = HTTPBearer()
+
+ROLE_CLINICIAN = "Clinician"
+ROLE_COORDINATOR = "Care Coordinator"
+ROLE_ANALYST = "Analyst"
+ROLE_ADMINISTRATOR = "Administrator"
+VALID_ROLES = {
+    ROLE_CLINICIAN,
+    ROLE_COORDINATOR,
+    ROLE_ANALYST,
+    ROLE_ADMINISTRATOR,
+}
+CLINICAL_READ_ROLES = (
+    ROLE_CLINICIAN,
+    ROLE_COORDINATOR,
+    ROLE_ADMINISTRATOR,
+)
+CLINICAL_WRITE_ROLES = (ROLE_CLINICIAN, ROLE_ADMINISTRATOR)
+ANALYTICS_ROLES = (
+    ROLE_CLINICIAN,
+    ROLE_ANALYST,
+    ROLE_ADMINISTRATOR,
+)
+OPERATIONS_ROLES = (*CLINICAL_READ_ROLES, ROLE_ANALYST)
 
 
 class User(Base):
@@ -143,6 +172,19 @@ class DischargeSummary(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class AdmissionAuditEvent(Base):
+    __tablename__ = "admission_audit_events"
+    id = Column(Integer, primary_key=True)
+    admission_id = Column(Integer, ForeignKey("admissions.id"), nullable=False, index=True)
+    actor_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    actor_name = Column(String, nullable=False)
+    actor_role = Column(String, nullable=False)
+    action = Column(String, nullable=False)
+    reason = Column(Text, nullable=False)
+    details = Column(Text, nullable=False, default="{}")
+    occurred_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+
 class SyntheticDischargeSummary(Base):
     __tablename__ = "synthetic_discharge_summaries"
     id = Column(Integer, primary_key=True)
@@ -182,6 +224,7 @@ class AdmissionInput(BaseModel):
     discharge_date: date
     diagnosis: str
     discharge_disposition: str = "Home"
+    reason: str = "Admission record created by authorized user."
 
 
 class ReviewInput(BaseModel):
@@ -197,6 +240,13 @@ class FollowUpInput(BaseModel):
 
 class DischargeApprovalInput(BaseModel):
     content: Optional[dict] = None
+
+
+class CapacityEstimateInput(BaseModel):
+    staffed_beds: int = Field(default=120, ge=1, le=5000)
+    monthly_admissions: int = Field(default=420, ge=0, le=100000)
+    eligible_admission_percent: float = Field(default=18, ge=0, le=100)
+    assumed_los_reduction_days: float = Field(default=0.5, ge=0, le=30)
 
 
 def get_db():
@@ -218,9 +268,51 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
         user = db.get(User, int(payload["sub"]))
         if not user:
             raise HTTPException(status_code=401, detail="Invalid credentials")
+        if user.role not in VALID_ROLES:
+            raise HTTPException(status_code=403, detail="Account role is not recognized")
         return user
     except (JWTError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+def require_roles(*allowed_roles):
+    def role_guard(user=Depends(get_current_user)):
+        if user.role not in allowed_roles:
+            raise HTTPException(status_code=403, detail="Your role does not have permission for this action")
+        return user
+
+    return role_guard
+
+
+def record_admission_audit(
+    db,
+    admission_id,
+    user,
+    action,
+    reason,
+    details=None,
+):
+    db.add(AdmissionAuditEvent(
+        admission_id=admission_id,
+        actor_user_id=user.id,
+        actor_name=user.name,
+        actor_role=user.role,
+        action=action,
+        reason=reason,
+        details=json.dumps(details or {}, ensure_ascii=False),
+    ))
+
+
+def admission_audit_payload(event):
+    return {
+        "id": event.id,
+        "actor_name": event.actor_name,
+        "actor_role": event.actor_role,
+        "action": event.action,
+        "reason": event.reason,
+        "occurred_at": event.occurred_at.isoformat() + "Z",
+        "details": json.loads(event.details),
+    }
 
 
 FEATURE_COLUMNS = [
@@ -420,11 +512,20 @@ def seed_demo(db):
     if db.query(User).count() == 0:
         password = bcrypt.hashpw(b"demo1234", bcrypt.gensalt()).decode()
         for name, email, role in [
-            ("Dr. Maya Chen", "clinician@carebridge.health", "Clinician"),
-            ("Alex Morgan", "coordinator@carebridge.health", "Care Coordinator"),
-            ("Jordan Lee", "admin@carebridge.health", "Administrator"),
+            ("Dr. Maya Chen", "clinician@carebridge.health", ROLE_CLINICIAN),
+            ("Alex Morgan", "coordinator@carebridge.health", ROLE_COORDINATOR),
+            ("Jordan Lee", "analyst@carebridge.health", ROLE_ANALYST),
+            ("Sam Taylor", "admin@carebridge.health", ROLE_ADMINISTRATOR),
         ]:
             db.add(User(name=name, email=email, password_hash=password, role=role))
+    elif not db.query(User).filter(User.email == "analyst@carebridge.health").first():
+        password = bcrypt.hashpw(b"demo1234", bcrypt.gensalt()).decode()
+        db.add(User(
+            name="Jordan Lee",
+            email="analyst@carebridge.health",
+            password_hash=password,
+            role=ROLE_ANALYST,
+        ))
     db.commit()
 
     if db.query(Patient).count() == 0:
@@ -526,13 +627,70 @@ def login(payload: LoginInput, db=Depends(get_db)):
             "user": {"id": user.id, "name": user.name, "email": user.email, "role": user.role}}
 
 
+@app.get("/api/v1/operations/capacity-demo")
+def capacity_demo(user=Depends(require_roles(*OPERATIONS_ROLES))):
+    return {
+        "is_synthetic_demo": True,
+        "assumptions": CAPACITY_DEFAULTS,
+        "notice": (
+            "Illustrative planning scenario only. These defaults are synthetic assumptions, "
+            "not observed hospital data or a forecast."
+        ),
+    }
+
+
+@app.post("/api/v1/operations/capacity-demo/estimate")
+def estimate_capacity_impact(
+    payload: CapacityEstimateInput,
+    user=Depends(require_roles(*OPERATIONS_ROLES)),
+):
+    horizon = CAPACITY_DEFAULTS["planning_horizon_days"]
+    eligible_admissions = (
+        payload.monthly_admissions * payload.eligible_admission_percent / 100
+    )
+    bed_days_released = eligible_admissions * payload.assumed_los_reduction_days
+    bed_equivalent = bed_days_released / horizon
+    capacity_percent = bed_equivalent / payload.staffed_beds * 100
+    return {
+        "is_synthetic_demo": True,
+        "assumptions": {
+            **payload.model_dump(),
+            "planning_horizon_days": horizon,
+        },
+        "estimated_eligible_admissions": round(eligible_admissions, 2),
+        "estimated_bed_days_released": round(bed_days_released, 2),
+        "estimated_bed_equivalent_capacity": round(bed_equivalent, 2),
+        "staffed_bed_capacity_percent": round(capacity_percent, 2),
+        "notice": (
+            "Arithmetic scenario, not an outcome forecast. Assumes the same LOS reduction "
+            "for every eligible admission, a 30-day horizon, and no demand, case-mix, "
+            "readmission, or operational constraints."
+        ),
+    }
+
+
+@app.get("/api/v1/operations/capacity-demo/admissions")
+def capacity_demo_admissions(
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
+):
+    return {
+        "is_synthetic_demo": True,
+        "admissions": synthetic_capacity_admissions(),
+    }
+
+
 @app.get("/api/v1/auth/me")
 def me(user=Depends(get_current_user)):
     return {"id": user.id, "name": user.name, "email": user.email, "role": user.role}
 
 
 @app.get("/api/v1/patients")
-def patients(search: str = "", department: str = "", db=Depends(get_db)):
+def patients(
+    search: str = "",
+    department: str = "",
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
+):
     query = db.query(Patient)
     if search:
         query = query.filter(Patient.external_id.ilike(f"%{search}%") | Patient.name.ilike(f"%{search}%"))
@@ -545,7 +703,11 @@ def patients(search: str = "", department: str = "", db=Depends(get_db)):
 
 
 @app.post("/api/v1/patients")
-def create_patient(payload: PatientInput, db=Depends(get_db), user=Depends(get_current_user)):
+def create_patient(
+    payload: PatientInput,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
     if db.query(Patient).filter(Patient.external_id == payload.external_id).first():
         raise HTTPException(status_code=409, detail="Patient ID already exists")
     patient = Patient(**payload.model_dump())
@@ -556,7 +718,11 @@ def create_patient(payload: PatientInput, db=Depends(get_db), user=Depends(get_c
 
 
 @app.get("/api/v1/patients/{patient_id}")
-def patient_detail(patient_id: int, db=Depends(get_db)):
+def patient_detail(
+    patient_id: int,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
+):
     patient = db.get(Patient, patient_id)
     if not patient:
         raise HTTPException(status_code=404, detail="Patient not found")
@@ -571,7 +737,11 @@ def patient_detail(patient_id: int, db=Depends(get_db)):
 
 
 @app.post("/api/v1/patients/upload")
-async def upload_csv(file: UploadFile = File(...), db=Depends(get_db), user=Depends(get_current_user)):
+async def upload_csv(
+    file: UploadFile = File(...),
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only CSV files are accepted")
     content = await file.read()
@@ -682,32 +852,74 @@ async def upload_csv(file: UploadFile = File(...), db=Depends(get_db), user=Depe
         else:
             intervention_type = "Follow-up appointment coordination"
             reason = "Confirm a post-discharge appointment with the care team."
-        db.add(Intervention(
+        intervention = Intervention(
             admission_id=admission.id,
             intervention_type=intervention_type,
             reason=reason,
             priority="High" if category in ("High", "Critical") else "Normal",
             status="Pending review",
             due_date=date.today() + timedelta(days=7),
-        ))
+        )
+        db.add(intervention)
+        record_admission_audit(
+            db,
+            admission.id,
+            user,
+            "Admission imported",
+            "A validated CSV row created this admission.",
+            {"source": "CSV import"},
+        )
+        record_admission_audit(
+            db,
+            admission.id,
+            user,
+            "Risk estimate generated",
+            "The risk estimate was generated when the validated admission was imported.",
+            {"model_version": MODEL_VERSION, "probability": round(probability, 6)},
+        )
+        record_admission_audit(
+            db,
+            admission.id,
+            user,
+            "Recommendation created",
+            reason,
+            {"intervention_type": intervention.intervention_type},
+        )
         added += 1
     db.commit()
     return {"added": added, "skipped": skipped, "rows": len(data)}
 
 
 @app.post("/api/v1/admissions")
-def create_admission(payload: AdmissionInput, db=Depends(get_db), user=Depends(get_current_user)):
+def create_admission(
+    payload: AdmissionInput,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
     if not db.get(Patient, payload.patient_id):
         raise HTTPException(status_code=404, detail="Patient not found")
-    admission = Admission(**payload.model_dump())
+    admission = Admission(**payload.model_dump(exclude={"reason"}))
     db.add(admission)
+    db.flush()
+    record_admission_audit(
+        db,
+        admission.id,
+        user,
+        "Admission created",
+        payload.reason.strip() or "Admission record created by authorized user.",
+        {"diagnosis": admission.diagnosis},
+    )
     db.commit()
     db.refresh(admission)
     return {"id": admission.id}
 
 
 @app.post("/api/v1/predictions/score/{admission_id}")
-def score_admission(admission_id: int, db=Depends(get_db)):
+def score_admission(
+    admission_id: int,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
     admission = db.get(Admission, admission_id)
     if not admission:
         raise HTTPException(status_code=404, detail="Admission not found")
@@ -717,6 +929,18 @@ def score_admission(admission_id: int, db=Depends(get_db)):
     prediction = Prediction(admission_id=admission_id, probability=probability,
                             risk_category=risk_category(probability), model_version=MODEL_VERSION)
     db.add(prediction)
+    record_admission_audit(
+        db,
+        admission.id,
+        user,
+        "Risk estimate generated",
+        "An authorized user requested a new risk estimate for this admission.",
+        {
+            "model_version": MODEL_VERSION,
+            "probability": round(probability, 6),
+            "risk_category": prediction.risk_category,
+        },
+    )
     db.commit()
     db.refresh(prediction)
     return prediction_payload(prediction, patient, admission)
@@ -741,7 +965,7 @@ def prediction_payload(prediction, patient, admission):
 
 
 @app.get("/api/v1/predictions")
-def predictions(db=Depends(get_db)):
+def predictions(db=Depends(get_db), user=Depends(require_roles(*CLINICAL_READ_ROLES))):
     rows = []
     for prediction in db.query(Prediction).order_by(Prediction.probability.desc()).all():
         admission = db.get(Admission, prediction.admission_id)
@@ -750,8 +974,17 @@ def predictions(db=Depends(get_db)):
     return rows
 
 
+@app.get("/api/v1/ai/status")
+def local_ai_status(user=Depends(get_current_user)):
+    return get_local_ai_status()
+
+
 @app.get("/api/v1/predictions/{prediction_id}")
-def prediction_detail(prediction_id: int, db=Depends(get_db)):
+def prediction_detail(
+    prediction_id: int,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
+):
     prediction = db.get(Prediction, prediction_id)
     if not prediction:
         raise HTTPException(status_code=404, detail="Prediction not found")
@@ -761,7 +994,7 @@ def prediction_detail(prediction_id: int, db=Depends(get_db)):
 
 
 @app.get("/api/v1/interventions")
-def interventions(db=Depends(get_db)):
+def interventions(db=Depends(get_db), user=Depends(require_roles(*CLINICAL_READ_ROLES))):
     rows = []
     for intervention in db.query(Intervention).all():
         admission = db.get(Admission, intervention.admission_id)
@@ -769,7 +1002,8 @@ def interventions(db=Depends(get_db)):
         prediction = db.query(Prediction).filter(Prediction.admission_id == admission.id).order_by(Prediction.id.desc()).first()
         followup = db.query(FollowUp).filter(FollowUp.intervention_id == intervention.id).first()
         rows.append({
-            "id": intervention.id, "patient_id": patient.external_id, "patient_name": patient.name,
+            "id": intervention.id, "admission_id": admission.id,
+            "patient_id": patient.external_id, "patient_name": patient.name,
             "department": patient.department, "risk": round(prediction.probability * 100) if prediction else 0,
             "risk_category": prediction.risk_category if prediction else "Low",
             "intervention_type": intervention.intervention_type, "reason": intervention.reason,
@@ -781,10 +1015,80 @@ def interventions(db=Depends(get_db)):
     return sorted(rows, key=lambda r: r["risk"], reverse=True)
 
 
+@app.get("/api/v1/admissions/{admission_id}/audit")
+def admission_audit(
+    admission_id: int,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
+):
+    if not db.get(Admission, admission_id):
+        raise HTTPException(status_code=404, detail="Admission not found")
+    events = db.query(AdmissionAuditEvent).filter(
+        AdmissionAuditEvent.admission_id == admission_id
+    ).order_by(AdmissionAuditEvent.occurred_at, AdmissionAuditEvent.id).all()
+    return [admission_audit_payload(event) for event in events]
+
+
+@app.post("/api/v1/interventions/{intervention_id}/explain-ai")
+def explain_intervention_with_ai(
+    intervention_id: int,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
+):
+    intervention = db.get(Intervention, intervention_id)
+    if not intervention:
+        raise HTTPException(status_code=404, detail="Intervention not found")
+    admission = db.get(Admission, intervention.admission_id)
+    patient = db.get(Patient, admission.patient_id)
+    prediction = db.query(Prediction).filter(
+        Prediction.admission_id == admission.id
+    ).order_by(Prediction.id.desc()).first()
+    if not prediction:
+        raise HTTPException(status_code=409, detail="No risk prediction is available to explain")
+
+    factors = prediction_payload(prediction, patient, admission)["factors"]
+    context = {
+        "estimated_readmission_risk_percent": round(prediction.probability * 100),
+        "risk_category": prediction.risk_category,
+        "existing_intervention": intervention.intervention_type,
+        "intervention_status": intervention.status,
+        "model_factors": [
+            {
+                "name": factor["name"],
+                "value": factor["value"],
+                "direction": factor["direction"],
+                "contribution_log_odds": factor["contribution_log_odds"],
+            }
+            for factor in factors
+        ],
+    }
+    explanation = generate_local_ai_text(
+        "Explain the supplied Logistic Regression readmission estimate in plain English. "
+        "Return exactly two factual sentences: state the estimated risk and category, then "
+        "describe how the supplied factors influence the model's estimate and name the listed "
+        "intervention with its current status verbatim. Factors are model contributions, not "
+        "causes or certainty about an outcome. Do not imply an intervention is active, approved, "
+        "completed, or in place unless the supplied status says so. Do not suggest, recommend, "
+        "or request any action or adjustment; use only the supplied facts.",
+        json.dumps(context, ensure_ascii=False),
+        max_tokens=110,
+    )
+    return {
+        "explanation": explanation,
+        "model": OLLAMA_MODEL,
+        "note": (
+            "AI-generated explanation. Model contributions are not causes or certainty; "
+            "verify the factors and intervention status before use."
+        ),
+    }
+
+
 @app.post("/api/v1/reviews")
-def create_review(payload: dict, db=Depends(get_db), user=Depends(get_current_user)):
-    if user.role not in ("Clinician", "Administrator"):
-        raise HTTPException(status_code=403, detail="Clinician review permission required")
+def create_review(
+    payload: dict,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
     intervention = db.get(Intervention, int(payload["intervention_id"]))
     if not intervention:
         raise HTTPException(status_code=404, detail="Intervention not found")
@@ -796,17 +1100,37 @@ def create_review(payload: dict, db=Depends(get_db), user=Depends(get_current_us
                     created_at=datetime.utcnow())
     intervention.status = "Approved" if decision in ("approved", "modified") else "Rejected" if decision == "rejected" else "Escalated"
     db.add(review)
-    db.commit()
+    record_admission_audit(
+        db,
+        intervention.admission_id,
+        user,
+        "Clinician review recorded",
+        (payload.get("comments") or "").strip()
+        or f"The clinician recorded the decision '{decision}'.",
+        {
+            "intervention_id": intervention.id,
+            "decision": decision,
+            "resulting_status": intervention.status,
+        },
+    )
     if decision in ("approved", "modified"):
         if not db.query(FollowUp).filter(FollowUp.intervention_id == intervention.id).first():
             db.add(FollowUp(intervention_id=intervention.id, status="Pending",
                             scheduled_date=date.today() + timedelta(days=7)))
-            db.commit()
+            record_admission_audit(
+                db,
+                intervention.admission_id,
+                user,
+                "Follow-up created",
+                "A follow-up was created after the clinician approved the recommendation.",
+                {"intervention_id": intervention.id},
+            )
+    db.commit()
     return {"id": review.id, "decision": decision, "status": intervention.status}
 
 
 @app.get("/api/v1/followups")
-def followups(db=Depends(get_db)):
+def followups(db=Depends(get_db), user=Depends(require_roles(*CLINICAL_READ_ROLES))):
     rows = []
     for followup in db.query(FollowUp).all():
         intervention = db.get(Intervention, followup.intervention_id)
@@ -822,22 +1146,42 @@ def followups(db=Depends(get_db)):
 
 
 @app.patch("/api/v1/followups/{followup_id}/status")
-def update_followup(followup_id: int, payload: FollowUpInput, db=Depends(get_db), user=Depends(get_current_user)):
+def update_followup(
+    followup_id: int,
+    payload: FollowUpInput,
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
+):
     followup = db.get(FollowUp, followup_id)
     if not followup:
         raise HTTPException(status_code=404, detail="Follow-up not found")
+    previous_status = followup.status
     followup.status = payload.status
     followup.notes = payload.notes
     if payload.scheduled_date:
         followup.scheduled_date = payload.scheduled_date
     if payload.status == "Completed":
         followup.completed_date = date.today()
+    intervention = db.get(Intervention, followup.intervention_id)
+    record_admission_audit(
+        db,
+        intervention.admission_id,
+        user,
+        "Follow-up updated",
+        payload.notes.strip()
+        or f"Follow-up status changed from '{previous_status}' to '{followup.status}'.",
+        {
+            "followup_id": followup.id,
+            "previous_status": previous_status,
+            "new_status": followup.status,
+        },
+    )
     db.commit()
     return {"id": followup.id, "status": followup.status}
 
 
 @app.get("/api/v1/analytics/overview")
-def analytics(db=Depends(get_db)):
+def analytics(db=Depends(get_db), user=Depends(require_roles(*ANALYTICS_ROLES))):
     admissions = db.query(Admission).all()
     latest_predictions = []
     department_data = {}
@@ -906,7 +1250,7 @@ def analytics(db=Depends(get_db)):
 
 
 @app.get("/api/v1/analytics/model-performance")
-def model_performance():
+def model_performance(user=Depends(require_roles(*ANALYTICS_ROLES))):
     return MODEL_EVALUATION
 
 
@@ -922,7 +1266,10 @@ def discharge_summary_payload(summary):
 
 
 @app.get("/api/v1/discharge/admissions")
-def discharge_admissions(db=Depends(get_db), user=Depends(get_current_user)):
+def discharge_admissions(
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
     result = []
     for admission in db.query(Admission).order_by(Admission.id.desc()).all():
         patient = db.get(Patient, admission.patient_id)
@@ -945,10 +1292,8 @@ def generate_discharge_summary(
     admission_id: int,
     language: str = "en",
     db=Depends(get_db),
-    user=Depends(get_current_user),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
 ):
-    if user.role not in ("Clinician", "Administrator"):
-        raise HTTPException(status_code=403, detail="Clinician permission required")
     if language not in LANGUAGES:
         raise HTTPException(
             status_code=422,
@@ -1012,6 +1357,15 @@ def generate_discharge_summary(
         status="Draft",
     )
     db.add(summary)
+    db.flush()
+    record_admission_audit(
+        db,
+        admission.id,
+        user,
+        "Discharge draft generated",
+        "The clinician requested a discharge instruction draft using recorded admission details.",
+        {"summary_id": summary.id, "language": language, "status": summary.status},
+    )
     db.commit()
     db.refresh(summary)
     return discharge_summary_payload(summary)
@@ -1021,7 +1375,7 @@ def generate_discharge_summary(
 def get_discharge_summary(
     admission_id: int,
     db=Depends(get_db),
-    user=Depends(get_current_user),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
 ):
     summary = db.query(DischargeSummary).filter(
         DischargeSummary.admission_id == admission_id
@@ -1034,10 +1388,8 @@ def approve_discharge_summary(
     summary_id: int,
     payload: DischargeApprovalInput,
     db=Depends(get_db),
-    user=Depends(get_current_user),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
 ):
-    if user.role not in ("Clinician", "Administrator"):
-        raise HTTPException(status_code=403, detail="Clinician permission required")
     summary = db.get(DischargeSummary, summary_id)
     if not summary:
         raise HTTPException(status_code=404, detail="Discharge summary not found")
@@ -1047,6 +1399,14 @@ def approve_discharge_summary(
         summary.content = json.dumps(payload.content)
     summary.status = "Approved"
     summary.approved_by = user.id
+    record_admission_audit(
+        db,
+        summary.admission_id,
+        user,
+        "Discharge instructions approved",
+        "The clinician reviewed and approved the discharge instructions.",
+        {"summary_id": summary.id, "status": summary.status},
+    )
     db.commit()
     db.refresh(summary)
     return discharge_summary_payload(summary)
@@ -1066,7 +1426,7 @@ def synthetic_discharge_summary_payload(summary):
 @app.get("/api/v1/discharge/demo/scenarios")
 def list_synthetic_discharge_scenarios(
     db=Depends(get_db),
-    user=Depends(get_current_user),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
 ):
     result = []
     for scenario in synthetic_discharge_scenarios():
@@ -1084,7 +1444,7 @@ def list_synthetic_discharge_scenarios(
 def get_synthetic_discharge_draft(
     scenario_id: str,
     db=Depends(get_db),
-    user=Depends(get_current_user),
+    user=Depends(require_roles(*CLINICAL_READ_ROLES)),
 ):
     if scenario_id not in SYNTHETIC_DISCHARGE_SCENARIOS:
         raise HTTPException(status_code=404, detail="Synthetic demo scenario not found")
@@ -1096,15 +1456,7 @@ def get_synthetic_discharge_draft(
     }
 
 
-@app.post("/api/v1/discharge/demo/scenarios/{scenario_id}/generate")
-def generate_synthetic_discharge_draft(
-    scenario_id: str,
-    language: str = "en",
-    db=Depends(get_db),
-    user=Depends(get_current_user),
-):
-    if user.role not in ("Clinician", "Administrator"):
-        raise HTTPException(status_code=403, detail="Clinician permission required")
+def build_synthetic_discharge_content(scenario_id, language):
     if language not in LANGUAGES:
         raise HTTPException(
             status_code=422,
@@ -1120,7 +1472,7 @@ def generate_synthetic_discharge_draft(
     follow_up_date = (
         date.today() + timedelta(days=scenario["follow_up_days"])
     ).isoformat()
-    content = {
+    return {
         "is_synthetic_demo": True,
         "synthetic_notice": demo_translation["notice"],
         "language": language,
@@ -1150,6 +1502,9 @@ def generate_synthetic_discharge_draft(
         "contact_information": demo_translation["contact"],
         "review_notice": translation["review_notice"],
     }
+
+
+def save_synthetic_discharge_draft(db, scenario_id, content):
     summary = SyntheticDischargeSummary(
         scenario_id=scenario_id,
         content=json.dumps(content),
@@ -1161,15 +1516,55 @@ def generate_synthetic_discharge_draft(
     return synthetic_discharge_summary_payload(summary)
 
 
+@app.post("/api/v1/discharge/demo/scenarios/{scenario_id}/generate")
+def generate_synthetic_discharge_draft(
+    scenario_id: str,
+    language: str = "en",
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
+    content = build_synthetic_discharge_content(scenario_id, language)
+    return save_synthetic_discharge_draft(db, scenario_id, content)
+
+
+@app.post("/api/v1/discharge/demo/scenarios/{scenario_id}/generate-ai")
+def generate_synthetic_discharge_draft_with_ai(
+    scenario_id: str,
+    language: str = "en",
+    db=Depends(get_db),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
+):
+    content = build_synthetic_discharge_content(scenario_id, language)
+    scenario = SYNTHETIC_DISCHARGE_SCENARIOS[scenario_id]
+    facts = {
+        "language": LANGUAGES[language],
+        "diagnosis": content["diagnosis"],
+        "medication_names": scenario["medications"],
+        "follow_up_arrangements": content["follow_up_arrangements"],
+        "discharge_date": content["discharge_date"],
+    }
+    content["ai_patient_summary"] = generate_local_ai_text(
+        f"Write in {LANGUAGES[language]}. Format these fictional demo facts as exactly "
+        "three short, neutral lines: diagnosis only; medication names only as a list; "
+        "follow-up arrangement only. Use the supplied facts verbatim wherever possible. "
+        "Do not describe what any medicine is used for or how to take it. Do not address "
+        "the patient, give instructions, recommendations, medical advice, or add facts. "
+        "Do not invent or translate drug names. Output no heading or extra text.",
+        json.dumps(facts, ensure_ascii=False),
+        max_tokens=180,
+    )
+    content["ai_generated"] = True
+    content["ai_model"] = OLLAMA_MODEL
+    return save_synthetic_discharge_draft(db, scenario_id, content)
+
+
 @app.post("/api/v1/discharge/demo/summaries/{summary_id}/approve")
 def approve_synthetic_discharge_draft(
     summary_id: int,
     payload: DischargeApprovalInput,
     db=Depends(get_db),
-    user=Depends(get_current_user),
+    user=Depends(require_roles(*CLINICAL_WRITE_ROLES)),
 ):
-    if user.role not in ("Clinician", "Administrator"):
-        raise HTTPException(status_code=403, detail="Clinician permission required")
     summary = db.get(SyntheticDischargeSummary, summary_id)
     if not summary:
         raise HTTPException(status_code=404, detail="Synthetic demo draft not found")
